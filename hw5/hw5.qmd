@@ -1,0 +1,307 @@
+---
+title: "hw5"
+author: "Runyang Xu"
+format:
+  html:
+    embed-resources: true
+editor: visual
+---
+
+# https://github.com/runyangxu/DATASCI506/blob/main/hw5/hw5.html
+
+# Problem 1
+
+## 1
+
+```{r}
+library(methods)
+
+setClass("waldCI", slots = c(lb = "numeric", ub = "numeric",
+                              level = "numeric"))
+
+setValidity("waldCI", function(object) {
+  x <- c(object@lb, object@ub, object@level)
+  if (length(object@lb) != 1 || length(object@ub) != 1 ||
+      length(object@level) != 1 || any(!is.finite(x)))
+    return("All values must be finite scalars.")
+  if (object@lb > object@ub) return("Invalid bounds.")
+  if (object@level <= 0 || object@level >= 1)
+    return("Invalid confidence level.")
+  TRUE
+})
+
+#' Create a Wald confidence interval.
+#' @param level Confidence level.
+#' @param mean Estimated mean.
+#' @param sterr Standard error.
+#' @param lb Lower bound.
+#' @param ub Upper bound.
+#' @return A waldCI object.
+makeCI <- function(level, mean = NULL, sterr = NULL,
+                   lb = NULL, ub = NULL) {
+  if (length(level) != 1 || !is.finite(level) ||
+      level <= 0 || level >= 1) stop("Invalid level.")
+  if (!is.null(mean) && !is.null(sterr) &&
+      is.null(lb) && is.null(ub)) {
+    if (length(mean) != 1 || length(sterr) != 1 ||
+        !is.finite(mean) || !is.finite(sterr) || sterr < 0)
+      stop("Invalid mean or standard error.")
+    z <- qnorm((1 + level) / 2)
+    lb <- mean - z * sterr
+    ub <- mean + z * sterr
+  } else if (is.null(lb) || is.null(ub) ||
+             !is.null(mean) || !is.null(sterr)) {
+    stop("Supply either mean and sterr or lb and ub.")
+  }
+  new("waldCI", lb = lb, ub = ub, level = level)
+}
+
+setMethod("show", "waldCI", function(object) {
+  cat(100 * object@level, "% CI: (", object@lb, ", ",
+      object@ub, ")\n", sep = "")
+})
+```
+
+```{r}
+setGeneric("lb", function(x) standardGeneric("lb"))
+setGeneric("ub", function(x) standardGeneric("ub"))
+setGeneric("sterr", function(x) standardGeneric("sterr"))
+setGeneric("level", function(x) standardGeneric("level"))
+
+setMethod("lb", "waldCI", function(x) x@lb)
+setMethod("ub", "waldCI", function(x) x@ub)
+setMethod("level", "waldCI", function(x) x@level)
+setMethod("mean", "waldCI", function(x, ...) (lb(x) + ub(x)) / 2)
+setMethod("sterr", "waldCI", function(x) {
+  (ub(x) - lb(x)) / (2 * qnorm((1 + level(x)) / 2))
+})
+```
+
+```{r}
+setGeneric("lb<-", function(x, value) standardGeneric("lb<-"))
+setGeneric("ub<-", function(x, value) standardGeneric("ub<-"))
+setGeneric("mean<-", function(x, value) standardGeneric("mean<-"))
+setGeneric("sterr<-", function(x, value) standardGeneric("sterr<-"))
+setGeneric("level<-", function(x, value) standardGeneric("level<-"))
+
+setReplaceMethod("lb", "waldCI", function(x, value) {
+  makeCI(level(x), lb = value, ub = ub(x))
+})
+setReplaceMethod("ub", "waldCI", function(x, value) {
+  makeCI(level(x), lb = lb(x), ub = value)
+})
+setReplaceMethod("mean", "waldCI", function(x, value) {
+  makeCI(level(x), mean = value, sterr = sterr(x))
+})
+setReplaceMethod("sterr", "waldCI", function(x, value) {
+  makeCI(level(x), mean = mean(x), sterr = value)
+})
+setReplaceMethod("level", "waldCI", function(x, value) {
+  makeCI(value, mean = mean(x), sterr = sterr(x))
+})
+```
+
+```{r}
+setGeneric("contains", function(x, value) standardGeneric("contains"))
+setMethod("contains", "waldCI", function(x, value) {
+  value >= lb(x) & value <= ub(x)
+})
+
+setGeneric("overlap", function(x, y) standardGeneric("overlap"))
+setMethod("overlap", c("waldCI", "waldCI"), function(x, y) {
+  max(lb(x), lb(y)) <= min(ub(x), ub(y))
+})
+
+setGeneric("as.numeric")
+setMethod("as.numeric", "waldCI", function(x, ...) c(lb(x), ub(x)))
+
+setGeneric("transformCI", function(x, fun) standardGeneric("transformCI"))
+setMethod("transformCI", c("waldCI", "function"), function(x, fun) {
+  warning("Only monotonic functions should be used.")
+  bounds <- sort(vapply(c(lb(x), ub(x)), fun, numeric(1)),
+                 na.last = TRUE)
+  makeCI(level(x), lb = bounds[1], ub = bounds[2])
+})
+```
+
+## 2
+
+```{r}
+ci1 <- makeCI(.95, lb = 17.2, ub = 24.7)
+ci2 <- makeCI(.99, mean = 13, sterr = 2.5)
+ci3 <- makeCI(.75, lb = 27.43, ub = 39.22)
+
+ci1
+ci2
+ci3
+as.numeric(ci1)
+as.numeric(ci2)
+as.numeric(ci3)
+lb(ci2)
+ub(ci2)
+mean(ci1)
+sterr(ci3)
+level(ci2)
+lb(ci2) <- 10.5
+mean(ci3) <- 34
+level(ci3) <- .8
+contains(ci1, 17)
+contains(ci3, 44)
+overlap(ci1, ci2)
+eci1 <- transformCI(ci1, sqrt)
+eci1
+mean(transformCI(ci2, log))
+```
+
+## 3
+
+```{r}
+try(makeCI(.95, mean = 10, sterr = -2))
+try(makeCI(.95, lb = 20, ub = 10))
+try(makeCI(.95, lb = 0, ub = Inf))
+try(lb(ci1) <- 30)
+try(ub(ci1) <- 10)
+try(mean(ci1) <- Inf)
+try(sterr(ci1) <- -1)
+try(level(ci1) <- 1.5)
+```
+
+# Problem 2
+
+```{r}
+library(data.table)
+library(knitr)
+library(magrittr)
+
+tennis <- fread("https://raw.githubusercontent.com/azhou5849/tennis-atp-sackmann-data/master/atp_matches_2019.csv")
+```
+
+## 1
+
+```{r}
+tournaments <- tennis[, uniqueN(tourney_id)]
+kable(data.table(tournaments))
+```
+
+There were 128 tournaments in 2019.
+
+## 2
+
+```{r}
+champions <- tennis[round == "F", .(titles = .N),
+                    by = .(winner_id, winner_name)]
+
+champions[, .(players_with_multiple_titles = sum(titles > 1),
+              most_titles = max(titles))] %>% kable()
+champions[titles == max(titles)] %>% kable()
+```
+
+Yes, 12 players won more than one tournament. Novak Djokovic and Dominic Thiem tied for the most titles, with 5 titles each.
+
+## 3
+
+```{r}
+aces <- tennis[!is.na(w_ace) & !is.na(l_ace)]
+aces[, difference := w_ace - l_ace]
+
+aces[, .(mean_winner_aces = mean(w_ace),
+         mean_loser_aces = mean(l_ace),
+         mean_difference = mean(difference),
+         percent_more_aces = 100 * mean(difference > 0))] %>%
+  kable(digits = 2)
+
+hist(aces$difference, breaks = 30, col = "steelblue",
+     main = "Difference in Aces (Winner - Loser)",
+     xlab = "Ace difference")
+abline(v = 0, lty = 2)
+```
+
+Winners averaged 7.50 aces per match, compared to 5.79 for losers. Winners had more aces in 57.28% of matches, suggesting that winners tend to serve more aces.
+
+## 4
+
+```{r}
+wins <- tennis[, .(wins = .N),
+               by = .(player_id = winner_id, player = winner_name)]
+losses <- tennis[, .(losses = .N), by = .(player_id = loser_id)]
+
+win_rates <- merge(wins, losses, by = "player_id", all = TRUE)
+win_rates[is.na(wins), wins := 0L]
+win_rates[is.na(losses), losses := 0L]
+win_rates[, matches := wins + losses]
+win_rates[, win_rate := wins / matches]
+win_rates <- win_rates[matches >= 5]
+best <- win_rates[win_rate == max(win_rate),
+                  .(player, wins, losses, matches, win_rate)]
+kable(best, digits = 3)
+```
+
+`Rafael Nadal had the highest win rate of 87.0%, winning 60 out of 69 matches`.
+
+# Problem 3
+
+```{r}
+library(plotly)
+
+covid <- fread("https://raw.githubusercontent.com/nytimes/covid-19-data/refs/heads/master/rolling-averages/us-states.csv")
+covid <- covid[state %in% state.name]
+covid[, date := as.Date(date)]
+```
+
+## 1
+
+```{r}
+us_cases <- covid[, .(cases_avg = sum(cases_avg, na.rm = TRUE)),
+                  by = date][order(date)]
+
+plot_ly(us_cases, x = ~date, y = ~cases_avg,
+        type = "scatter", mode = "lines",
+        line = list(color = "steelblue")) %>%
+  layout(title = "COVID-19 Waves in the United States",
+         xaxis = list(title = "Date"),
+         yaxis = list(title = "Daily new cases (7-day average)",
+                      tickformat = ",d"))
+```
+
+There were approximately 3 major spikes and 5 minor spikes. The major spikes occurred in January 2021, September 2021, and January 2022. The largest peak occurred on January 14, 2022, with approximately 796,116 daily cases.
+
+## 2
+
+```{r}
+state_rates <- covid[, .(total_rate = sum(cases_avg_per_100k,
+                                         na.rm = TRUE)),
+                     by = state][order(-total_rate)]
+selected <- state_rates[c(1, nrow(state_rates))]
+kable(selected, digits = 1)
+
+plot_ly(covid[state %in% selected$state][order(date)],
+        x = ~date, y = ~cases_avg_per_100k, color = ~state,
+        type = "scatter", mode = "lines") %>%
+  layout(title = "Highest and Lowest Cumulative COVID-19 Case Rates",
+         xaxis = list(title = "Date"),
+         yaxis = list(title = "Daily cases per 100,000 (7-day average)"),
+         legend = list(orientation = "h", y = -0.2))
+```
+
+Rhode Island had the highest cumulative case rate (43,295.5 per 100,000), while Maine had the lowest (22,020.2). Rhode Island experienced earlier and larger spikes, reaching 506.81 daily cases per 100,000 in January 2022, while Maine remained below 100 throughout the period.
+
+## 3
+
+```{r}
+first_five <- covid[cases_avg_per_100k >= 10,
+                    .(first_date = min(date)), by = state][order(first_date)][1:5]
+kable(first_five)
+
+plot_ly(covid[state %in% first_five$state &
+                date <= as.Date("2020-06-30")][order(date)],
+        x = ~date, y = ~cases_avg_per_100k, color = ~state,
+        type = "scatter", mode = "lines") %>%
+  layout(title = "First Five States with Substantial COVID-19 Spread",
+         xaxis = list(title = "Date"),
+         yaxis = list(title = "Daily cases per 100,000 (7-day average)"),
+         shapes = list(list(type = "line", xref = "paper", x0 = 0, x1 = 1,
+                            y0 = 10, y1 = 10,
+                            line = list(dash = "dash", color = "gray"))))
+```
+
+New York first reached 10 daily cases per 100,000 on March 22, followed by New Jersey on March 27 and Massachusetts on March 30. Louisiana and Connecticut both reached the threshold on March 31. New York also had the highest peak of approximately 51 cases per 100,000.
