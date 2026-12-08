@@ -1,0 +1,265 @@
+---
+title: "hw6"
+author: "Runyang Xu"
+format: html
+execute:
+  warning: false
+  message: false
+---
+
+# Problem 1 - Rcpp
+
+## 1
+
+```{r}
+library(Rcpp)
+library(knitr)
+
+cppFunction('
+double C_skewness(NumericVector x) {
+  int n = x.size();
+  double m = 0, m2 = 0, m3 = 0;
+  for (int i = 0; i < n; i++) {
+    m += x[i];
+  }
+  m /= n;
+  for (int i = 0; i < n; i++) {
+    double d = x[i] - m;
+    m2 += d * d;
+    m3 += d * d * d;
+  }
+  return (m3 / n) / pow(m2 / n, 1.5);
+}')
+```
+
+## 2
+
+```{r}
+R_skewness <- function(x) {
+  d <- x - mean(x)
+  mean(d^3) / mean(d^2)^1.5
+}
+```
+
+## 3
+
+```{r}
+set.seed(506)
+x <- rnorm(1000)
+C_skewness(x)
+R_skewness(x)
+all.equal(C_skewness(x), R_skewness(x))
+```
+
+## 4
+
+```{r}
+library(microbenchmark)
+set.seed(506)
+sizes <- c(10^3, 10^5, 10^6)
+results <- lapply(sizes, function(n) {
+  x <- rnorm(n)
+  b <- summary(microbenchmark(
+    Cpp = C_skewness(x), R = R_skewness(x),
+    times = 50, unit = "ms"))
+  data.frame(n = n, Cpp = b$median[1], R = b$median[2],
+             speedup = b$median[2] / b$median[1])
+})
+result1 <- do.call(rbind, results)
+kable(result1, digits = 4, col.names = c("n", "C++ (ms)",
+      "R (ms)", "Speedup"))
+```
+
+## 5
+
+Rcpp is about 13.33, 11.88, and 14.56 times faster than base R for the three vector lengths, respectively. Both methods become slower as the vector length increases. The relative speedup does not increase consistently, but the absolute time saved becomes larger for longer vectors.
+
+# Problem 2 - bootstrapWaldCI
+
+## 1
+
+```{r}
+source("waldCI.R")
+library(parallel)
+
+setClass("bootstrapWaldCI", contains = "waldCI",
+         slots = c(data = "data.frame", fun = "function",
+                   reps = "numeric", compute = "character"))
+
+makeBootstrapCI <- function(fun, data, reps = 100,
+                            level = 0.95,
+                            compute = c("serial", "parallel")) {
+  compute <- match.arg(compute)
+  data <- as.data.frame(data)
+  fun <- match.fun(fun)
+  n <- nrow(data)
+
+  boot <- function(i) {
+    fun(data[sample.int(n, n, replace = TRUE), , drop = FALSE])
+  }
+
+  if (compute == "serial") {
+    estimates <- sapply(seq_len(reps), boot)
+  } else {
+    cl <- makeCluster(2)
+    on.exit(stopCluster(cl))
+
+    clusterExport(cl, c("fun", "data", "n"),
+                  envir = environment())
+
+    clusterSetRNGStream(cl, 506)
+
+    estimates <- parSapply(cl, seq_len(reps), function(i) {
+      fun(data[sample.int(n, n, replace = TRUE), , drop = FALSE])
+    })
+  }
+
+  ci <- makeCI(level, mean = fun(data), sterr = sd(estimates))
+
+  new("bootstrapWaldCI", lb = ci@lb, ub = ci@ub,
+      level = level, data = data, fun = fun,
+      reps = reps, compute = compute)
+}
+
+setGeneric("rebootstrap", function(x) standardGeneric("rebootstrap"))
+setMethod("rebootstrap", "bootstrapWaldCI", function(x) {
+  makeBootstrapCI(x@fun, x@data, x@reps, x@level, x@compute)
+})
+```
+
+## 2
+
+```{r}
+set.seed(506)
+ci1 <- makeBootstrapCI(function(x) mean(x$y),
+                       ggplot2::diamonds, reps = 1000)
+ci1
+rebootstrap(ci1)
+```
+
+```{r}
+t1 <- system.time(makeBootstrapCI(function(x) mean(x$y),
+                 ggplot2::diamonds, reps = 1000, compute = "serial"))
+t2 <- system.time(makeBootstrapCI(function(x) mean(x$y),
+                 ggplot2::diamonds, reps = 1000, compute = "parallel"))
+time1 <- data.frame(compute = c("serial", "parallel"),
+                    elapsed = c(t1["elapsed"], t2["elapsed"]))
+kable(time1, digits = 3)
+```
+
+The serial method takes 16.14 seconds, while the parallel method takes 9.31 seconds. The parallel method is about 1.73 times faster because the bootstrap replications are distributed across two workers. For this relatively large dataset, parallel computing reduces the running time despite the additional overhead.
+
+## 3
+
+```{r}
+dispCoef <- function(data) {
+  fit <- lm(mpg ~ cyl + disp + wt, data = data)
+  unname(coef(fit)["disp"])
+}
+
+set.seed(506)
+ci2 <- makeBootstrapCI(dispCoef, mtcars, reps = 1000)
+ci2
+rebootstrap(ci2)
+```
+
+```{r}
+t1 <- system.time(makeBootstrapCI(dispCoef, mtcars,
+                 reps = 1000, compute = "serial"))
+t2 <- system.time(makeBootstrapCI(dispCoef, mtcars,
+                 reps = 1000, compute = "parallel"))
+time2 <- data.frame(compute = c("serial", "parallel"),
+                    elapsed = c(t1["elapsed"], t2["elapsed"]))
+kable(time2, digits = 3)
+```
+
+The serial and parallel methods take 0.39 and 0.38 seconds, respectively. There is almost no difference in performance. Since the dataset is small, the overhead of creating workers and transferring data limits the benefit of parallel computing.
+
+Both bootstrap confidence intervals contain zero, suggesting that the coefficient of disp is not statistically significant at the 5% level using these intervals.
+
+# Problem 3 - Large data
+
+## 1
+
+```{r}
+library(lme4)
+library(ggplot2)
+library(parallel)
+library(knitr)
+
+source("ps06q3.R")
+
+fit_country <- function(d) {
+  d$prior_gpa <- as.numeric(scale(d$prior_gpa))
+  d$forum_posts <- as.numeric(scale(d$forum_posts))
+  d$quiz_attempts <- as.numeric(scale(d$quiz_attempts))
+
+  fit <- glmer(
+    completed_course ~ prior_gpa + forum_posts +
+      quiz_attempts + (1 | device_type),
+    data = d,
+    family = binomial
+  )
+
+  fixef(fit)
+}
+
+total_serial <- system.time({
+  countries <- split(df, df$country)
+  times <- numeric(length(countries))
+  coefs <- vector("list", length(countries))
+
+  for (i in seq_along(countries)) {
+    times[i] <- system.time({
+      coefs[[i]] <- fit_country(countries[[i]])
+    })["elapsed"]
+  }
+  names(coefs) <- names(countries)
+})
+
+results <- data.frame(
+  country = names(countries),
+  forum_posts = sapply(coefs, function(x) x["forum_posts"]),
+  elapsed = times
+)
+
+kable(results, digits = 4)
+```
+
+```{r}
+ggplot(results, aes(x = country, y = forum_posts)) +
+  geom_col(fill = "steelblue") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(x = "Country", y = "Estimated coefficient",
+       title = "Effect of forum posts by country") +
+  theme_minimal()
+```
+
+All six estimated coefficients are positive, ranging from 0.1747 to 0.1916. Nigeria has the largest estimated coefficient, while Lithuania has the smallest. More forum posts are associated with higher odds of course completion after controlling for the other predictors and the random effect.
+
+## 2
+
+```{r}
+total_parallel <- system.time({
+  groups <- split(df, df$country)
+
+  cl <- makeCluster(6)
+  coefs2 <- tryCatch({
+    clusterEvalQ(cl, library(lme4))
+    parLapply(cl, groups, fit_country)
+  }, finally = stopCluster(cl))
+})
+
+total_parallel
+
+all.equal(coefs, coefs2)
+
+kable(data.frame(
+  serial = total_serial["elapsed"],
+  parallel = total_parallel["elapsed"],
+  speedup = total_serial["elapsed"] /
+    total_parallel["elapsed"]
+), digits = 3, row.names = FALSE)
+```
+
+The serial method takes 601.47 seconds, while the parallel method takes 254.38 seconds. Parallel computing provides a speedup of 2.36 and reduces the running time by approximately 57.7%. The speedup is less than six because the country datasets have different sizes and parallel processing introduces additional overhead.
