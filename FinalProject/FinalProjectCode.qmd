@@ -1,0 +1,646 @@
+---
+title: "Comparing Portfolio Risk Models and Their Impact on Optimal Asset Allocation"
+author: "Runyang Xu"
+format: html
+execute:
+  echo: true
+  message: false
+  warning: false
+---
+
+# Research questions
+
+We study five-day ETF return prediction, gain and loss probability estimation, and risk-minimizing portfolio allocation. The following analysis follows the same experiment as the paper and reports additional details for reproducibility.
+
+# 1. Data preparation
+
+## Load the packages
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(knitr)
+library(glmnet)
+set.seed(506)
+confidence <- 0.95
+n_sim <- 10000L
+weight_cap <- 0.60
+
+tickers <- c("SPY", "QQQ", "IWM", "TLT", "GLD")
+start_date <- as.Date("2015-01-01")
+end_date <- as.Date("2025-12-31")
+```
+
+## Load the market data
+
+```{r}
+cache_path <- "market-data-2015-2025.rds"
+if (!file.exists(cache_path)) {
+  fetch_series <- function(symbol, source, first_date) {
+    quantmod::getSymbols(
+      symbol, src = source, from = first_date, to = end_date + 1,
+      auto.assign = FALSE
+    )
+  }
+
+  etfs <- setNames(lapply(tickers, fetch_series, source = "yahoo",
+                          first_date = start_date), tickers)
+  vix <- fetch_series("VIXCLS", "FRED", start_date - 14)
+  market_data <- list(etfs = etfs, vix = vix)
+  saveRDS(market_data, cache_path)
+} else {
+  market_data <- readRDS(cache_path)
+}
+```
+
+## Clean the prices and calculate daily returns
+
+```{r}
+price_tables <- lapply(tickers, function(symbol) {
+  adjusted <- quantmod::Ad(market_data$etfs[[symbol]])
+  setNames(data.frame(date = as.Date(zoo::index(adjusted)),
+                      price = as.numeric(adjusted)), c("date", symbol))
+})
+
+if (any(vapply(price_tables, function(x) anyDuplicated(x$date) > 0L,
+               logical(1)))) {
+  stop("ETF prices contain duplicate trading dates.")
+}
+
+prices <- Reduce(function(x, y) full_join(x, y, by = "date"), price_tables) |>
+  filter(between(date, start_date, end_date)) |>
+  arrange(date)
+
+returns <- prices |>
+  mutate(across(all_of(tickers), ~ {
+    price <- replace(.x, !is.finite(.x) | .x <= 0, NA_real_)
+    price / lag(price) - 1
+  })) |>
+  filter(if_all(all_of(tickers), is.finite))
+
+vix_history <- data.frame(date = as.Date(zoo::index(market_data$vix)),
+                          vix = as.numeric(market_data$vix)) |>
+  filter(is.finite(vix)) |>
+  arrange(date)
+
+vix_row <- findInterval(returns$date - 1, vix_history$date)
+returns$prior_vix <- c(NA_real_, vix_history$vix)[vix_row + 1L]
+stopifnot(all(is.finite(returns$prior_vix)))
+stopifnot(all(complete.cases(prices[tickers])))
+stopifnot(all(as.matrix(prices[tickers]) > 0))
+```
+
+## Check the data
+
+```{r}
+kable(data.frame(
+  Price_dates = nrow(prices),
+  Return_dates = nrow(returns),
+  First = min(returns$date),
+  Last = max(returns$date)
+))
+```
+
+# 2. Build the prediction dataset
+
+## Calculate five-day returns
+
+The target for ETF $j$ is $Y_{j,t}=P_{j,t+5}/P_{j,t}-1$. Daily returns are calculated from adjusted prices. We exclude targets crossing calendar years and use non-overlapping five-day periods. All features are available before the entry date.
+
+```{r}
+h <- 5L
+weekly <- prices |>
+  mutate(end_date = lead(date, h),
+         across(all_of(tickers), ~ lead(.x, h) / .x - 1,
+                .names = "y_{.col}")) |>
+  select(date, end_date, starts_with("y_")) |>
+  filter(!is.na(end_date),
+         format(date, "%Y") == format(end_date, "%Y")) |>
+  mutate(year = as.integer(format(date, "%Y")))
+
+targets <- paste0("y_", tickers)
+```
+
+## Build features from past market data
+
+```{r}
+features <- returns |>
+  select(date, all_of(tickers), prior_vix) |>
+  mutate(across(all_of(tickers), lag, .names = "lag1_{.col}"),
+         across(all_of(tickers),
+                ~ lag(zoo::rollapplyr(1 + .x, 5, prod, fill = NA) - 1),
+                .names = "mom5_{.col}"),
+         across(all_of(tickers),
+                ~ lag(zoo::rollapplyr(.x, 20, sd, fill = NA)),
+                .names = "vol20_{.col}")) |>
+  select(-all_of(tickers))
+
+predictors <- setdiff(names(features), "date")
+weekly <- inner_join(weekly, features, by = "date") |>
+  drop_na() |>
+  arrange(date) |>
+  group_by(year) |>
+  slice(seq(1, n(), by = h)) |>
+  ungroup()
+
+stopifnot(length(predictors) == 16L, all(complete.cases(weekly)))
+```
+
+Each ETF model uses the same 16 predictors: three historical features for each of five ETFs, plus the previous available VIX. The full regression has 16 slope coefficients and one intercept.
+
+```{r}
+feature_info <- data.frame(
+  ETF = tickers,
+  Lagged_return = paste0("lag1_", tickers),
+  Five_day_momentum = paste0("mom5_", tickers),
+  Twenty_day_volatility = paste0("vol20_", tickers)
+)
+kable(feature_info)
+kable(data.frame(Predictor = "prior_vix", Definition = "Latest VIX before the entry date"))
+```
+
+Lagged return is $r_{j,t-1}$, momentum is $\prod_{k=1}^{5}(1+r_{j,t-k})-1$, and volatility is the sample standard deviation of the previous 20 daily returns. These measure recent price changes, trends and risk. Cross-asset predictors allow each ETF model to use information from the other ETFs.
+
+# 3. Split the data
+
+## Define the four experiments
+
+```{r}
+folds <- data.frame(
+  train_start = 2015:2018,
+  train_end = 2020:2023,
+  validation = 2021:2024,
+  test = 2022:2025
+)
+```
+
+## Create train, validation and test sets
+
+```{r}
+splits <- lapply(seq_len(nrow(folds)), function(i) {
+  f <- folds[i, ]
+  list(
+    train = filter(weekly, between(year, f$train_start, f$train_end)),
+    val = filter(weekly, year == f$validation),
+    test = filter(weekly, year == f$test)
+  )
+})
+names(splits) <- folds$test
+
+kable(data.frame(
+  Test_year = folds$test,
+  Train = sapply(splits, function(x) nrow(x$train)),
+  Validation = sapply(splits, function(x) nrow(x$val)),
+  Test = sapply(splits, function(x) nrow(x$test))
+), row.names = FALSE)
+```
+
+# 4. Detect influential points
+
+## Find the largest Cook's distance
+
+Cook's distance (Cook, 1977) measures an observation's influence on the fitted OLS regression. We remove only the largest-distance training observation for each ETF and fold in the Removed setting. A large distance does not imply a data error. Validation and test observations remain unchanged.
+
+```{r}
+find_point <- function(s, target) {
+  fit <- lm(reformulate(predictors, target), data = s$train)
+  i <- which.max(cooks.distance(fit))
+  data.frame(date = s$train$date[i], Cook = unname(cooks.distance(fit)[i]))
+}
+
+influence <- bind_rows(lapply(names(splits), function(yr) {
+  bind_rows(lapply(tickers, function(etf) {
+    mutate(find_point(splits[[yr]], paste0("y_", etf)),
+           year = as.integer(yr), ETF = etf)
+  }))
+}))
+```
+
+## Report the influential observations
+
+```{r}
+kable(influence |> arrange(year, ETF) |> select(year, ETF, date, Cook),
+      digits = 4, row.names = FALSE)
+```
+
+# 5. Train the models
+
+## Fit and tune the regressions
+
+Historical Mean uses the average fitted-sample return. Ordinary Least Squares (OLS) minimizes squared errors. Ridge (Hoerl and Kennard, 1970) uses an $L_2$ penalty, LASSO (Tibshirani, 1996) uses an $L_1$ penalty that can set coefficients to zero, and Elastic Net (Zou and Hastie, 2005) combines both. We use `glmnet` with its default predictor standardization. Validation MSE selects the penalty and mixing parameters. Final models are refitted on training and validation data.
+
+We save fitted coefficients on the original predictor scale for inspection. Mean is represented by an intercept and zero slopes; this is an intercept-only baseline, not a fitted 16-predictor regression.
+
+```{r}
+fit_models <- function(s, target, removed_date = NULL) {
+  train <- s$train
+  if (!is.null(removed_date)) {
+    train <- filter(train, date != removed_date)
+    stopifnot(nrow(train) == nrow(s$train) - 1L)
+  }
+  val <- s$val
+  test <- s$test
+  final_train <- bind_rows(train, val)
+  y <- train[[target]]
+  yv <- val[[target]]
+  x <- as.matrix(train[predictors])
+  xv <- as.matrix(val[predictors])
+  xf <- as.matrix(final_train[predictors])
+  xt <- as.matrix(test[predictors])
+
+  history <- bind_rows(s$train, val)
+  xh <- as.matrix(history[predictors])
+  ols <- lm(reformulate(predictors, target), data = final_train)
+  ols_train <- lm(reformulate(predictors, target), data = train)
+  val_error <- c(Mean = mean((yv - mean(y))^2),
+                 OLS = mean((yv - predict(ols_train, newdata = val))^2))
+  fitted_history <- list(Mean = rep(mean(final_train[[target]]), nrow(history)),
+                         OLS = as.numeric(predict(ols, newdata = history)))
+  forecasts <- list(
+    Mean = rep(mean(final_train[[target]]), nrow(test)),
+    OLS = as.numeric(predict(
+      ols, newdata = test))
+  )
+
+  coefficients <- list(
+    Mean = setNames(c(mean(final_train[[target]]), rep(0, length(predictors))),
+                    c("(Intercept)", predictors)),
+    OLS = coef(ols)
+  )
+  tuning <- data.frame(Model = c("Mean", "OLS"), Alpha = NA_real_,
+                       Lambda = c(NA_real_, 0))
+
+  for (model in c("Ridge", "LASSO", "Elastic Net")) {
+    alphas <- switch(model, Ridge = 0, LASSO = 1,
+                     `Elastic Net` = c(0.25, 0.5, 0.75))
+    best_error <- Inf
+    for (alpha in alphas) {
+      fit <- glmnet(x, y, alpha = alpha)
+      pred <- predict(fit, newx = xv)
+      errors <- colMeans((pred - yv)^2)
+      j <- which.min(errors)
+      if (errors[j] < best_error) {
+        best_error <- errors[j]
+        best_alpha <- alpha
+        best_lambda <- fit$lambda[j]
+      }
+    }
+    fit <- glmnet(xf, final_train[[target]], alpha = best_alpha,
+                  lambda = c(best_lambda * 1.01, best_lambda))
+    forecasts[[model]] <- as.numeric(predict(fit, newx = xt, s = best_lambda))
+    fitted_history[[model]] <- as.numeric(predict(fit, newx = xh, s = best_lambda))
+    val_error[model] <- best_error
+    b <- as.matrix(coef(fit, s = best_lambda))
+    coefficients[[model]] <- setNames(as.numeric(b[, 1]), rownames(b))
+    tuning <- bind_rows(tuning, data.frame(Model = model,
+                         Alpha = best_alpha, Lambda = best_lambda))
+  }
+
+  list(predictions = bind_rows(lapply(names(forecasts), function(model) {
+    data.frame(date = test$date, Model = model, Actual = test[[target]],
+               Predicted = forecasts[[model]], Val_MSE = unname(val_error[model]))
+  })), residuals = bind_rows(lapply(names(fitted_history), function(model) {
+    data.frame(date = history$date, Model = model,
+               Error = history[[target]] - fitted_history[[model]])
+  })), coefficients = bind_rows(lapply(names(coefficients), function(model) {
+    b <- coefficients[[model]]
+    data.frame(Model = model, Term = names(b), Coefficient = unname(b))
+  })), tuning = tuning)
+}
+```
+
+## Run the four rolling experiments
+
+```{r}
+experiments <- lapply(names(splits), function(yr) {
+  lapply(tickers, function(etf) {
+    s <- splits[[yr]]
+    target <- paste0("y_", etf)
+    point <- filter(influence, year == as.integer(yr), ETF == etf)$date
+    stopifnot(length(point) == 1L)
+    fits <- list(Original = fit_models(s, target),
+                 Removed = fit_models(s, target, point))
+    lapply(names(fits), function(setting) {
+      lapply(fits[[setting]], function(d) {
+        mutate(d, Data = setting, year = as.integer(yr), ETF = etf)
+      })
+    })
+  })
+})
+experiments <- unlist(experiments, recursive = FALSE)
+experiments <- unlist(experiments, recursive = FALSE)
+predictions <- bind_rows(lapply(experiments, `[[`, "predictions"))
+residuals <- bind_rows(lapply(experiments, `[[`, "residuals"))
+coefficients <- bind_rows(lapply(experiments, `[[`, "coefficients"))
+tuning <- bind_rows(lapply(experiments, `[[`, "tuning"))
+stopifnot(nrow(coefficients) == nrow(folds) * length(tickers) * 2L * 5L * 17L)
+
+stopifnot(all(is.finite(predictions$Predicted)))
+stopifnot(nrow(predictions) == sum(vapply(splits, function(s) nrow(s$test), integer(1))) *
+            length(tickers) * 5L * 2L)
+```
+
+## Inspect fitted coefficients
+
+The table shows all 16 slopes and the intercept for SPY in the 2022 test fold (Original setting), as an example. The full coefficient and tuning tables are exported below for every ETF, model, fold and data setting. Coefficients use different predictor units and their raw magnitudes should not be treated as comparable feature importance scores.
+
+```{r}
+kable(coefficients |> filter(year == 2022, ETF == "SPY", Data == "Original") |>
+        select(Term, Model, Coefficient) |>
+        pivot_wider(names_from = Model, values_from = Coefficient),
+      digits = 5, row.names = FALSE)
+```
+
+# 6. Evaluate predictions
+
+## Compare the test errors
+
+RMSE and MAE measure return prediction error; directional accuracy (DA) measures sign agreement. Out-of-sample $R^2$ compares squared error against the original historical mean. Positive values indicate improvement over that baseline. All evaluation uses the same test periods.
+
+```{r}
+baseline <- predictions |>
+  filter(Data == "Original", Model == "Mean") |>
+  select(year, ETF, date, Baseline = Predicted)
+
+predictions <- left_join(predictions, baseline, by = c("year", "ETF", "date"))
+stopifnot(all(is.finite(predictions$Baseline)))
+
+results <- predictions |>
+  group_by(Data, Model) |>
+  summarise(RMSE = sqrt(mean((Actual - Predicted)^2)),
+            MAE = mean(abs(Actual - Predicted)),
+            OOS_R2 = 1 - sum((Actual - Predicted)^2) /
+              sum((Actual - Baseline)^2),
+            DA = mean(sign(Actual) == sign(Predicted)),
+            .groups = "drop") |>
+  mutate(Model = factor(Model, levels = c("Mean", "OLS", "Ridge", "LASSO", "Elastic Net"))) |>
+  arrange(Model, Data)
+
+kable(pivot_wider(results, names_from = Data,
+                  values_from = c(RMSE, MAE, OOS_R2, DA)),
+      digits = 4, row.names = FALSE)
+```
+
+## Check the results by year
+
+```{r}
+score <- function(d, groups) {
+  d |>
+    group_by(across(all_of(groups))) |>
+    summarise(RMSE = sqrt(mean((Actual - Predicted)^2)),
+              MAE = mean(abs(Actual - Predicted)),
+              OOS_R2 = 1 - sum((Actual - Predicted)^2) /
+                sum((Actual - Baseline)^2),
+              DA = mean(sign(Actual) == sign(Predicted)), .groups = "drop")
+}
+by_year <- score(predictions, c("Data", "Model", "year"))
+
+kable(by_year |> select(Data, Model, year, OOS_R2) |>
+        pivot_wider(names_from = year, values_from = OOS_R2), digits = 4)
+```
+
+## Check performance by ETF
+
+The pooled results in the paper may hide differences between assets. We report OOS $R^2$ for each ETF under both data settings as a compact diagnostic.
+
+```{r}
+by_etf <- score(predictions, c("Data", "Model", "ETF"))
+kable(by_etf |> select(Data, Model, ETF, OOS_R2) |>
+        pivot_wider(names_from = ETF, values_from = OOS_R2), digits = 4)
+```
+
+## Select the models using validation data
+
+```{r}
+selected <- predictions |>
+  distinct(year, ETF, Data, Model, Val_MSE) |>
+  group_by(year, ETF) |>
+  slice_min(Val_MSE, n = 1, with_ties = FALSE) |>
+  ungroup()
+chosen <- semi_join(predictions, selected, by = c("year", "ETF", "Data", "Model"))
+```
+
+## Report the selected models and tuning parameters
+
+```{r}
+selected_details <- left_join(selected, tuning,
+                              by = c("year", "ETF", "Data", "Model"))
+kable(selected_details |> arrange(year, ETF) |>
+        select(year, ETF, Data, Model, Alpha, Lambda, Val_MSE),
+      digits = 6, row.names = FALSE)
+```
+
+## Compare direction accuracy with always predicting up
+
+```{r}
+kable(chosen |> summarise(DA = mean(sign(Actual) == sign(Predicted)),
+                         Always_up = mean(Actual > 0)), digits = 4)
+```
+
+The following table reports the overall performance of the validation-selected models. Selection is based on validation MSE, not test performance.
+
+```{r}
+kable(chosen |> mutate(Selection = "Validation selected") |>
+        score("Selection"), digits = 4)
+```
+
+# 7. Estimate gains, losses and risk
+
+## Simulate future returns
+
+Historical simulation samples past returns. Regression MC adds centered fitted residuals to predicted returns. Volatility MC scales centered standardized residuals by recent volatility, motivated by Hull and White (1998). Our implementation uses rolling 20-day volatility, not their original volatility model. We sample 10,000 joint scenarios. Gain and loss probabilities count positive and negative returns. VaR is the 95th percentile of losses, and ES averages the worst 5%, with fractional weighting at the tail boundary.
+
+```{r}
+tail_risk <- function(r) {
+  loss <- sort(-r, decreasing = TRUE)
+  k <- (1 - confidence) * length(loss)
+  m <- floor(k)
+  es <- (sum(head(loss, m)) + (k - m) * loss[m + 1L]) / k
+  c(Probability_gain = mean(r > 0), Probability_loss = mean(r < 0),
+    VaR = unname(quantile(loss, confidence, type = 1)), ES = es)
+}
+
+risk_row <- function(r, actual, method, date, yr, asset) {
+  z <- tail_risk(r)
+  data.frame(year = yr, date = date, ETF = asset, Method = method,
+             Actual = actual, as.list(z), check.names = FALSE)
+}
+```
+
+## Allocate capital using the simulated risk
+
+Equal Weight assigns 20% to each asset. Historical CVaR, Regression CVaR and Volatility CVaR minimize conditional tail loss on the three corresponding full empirical scenario sets, using the linear programming formulation of Rockafellar and Uryasev (2000). Historical weights are fixed within the test year; the other two CVaR strategies rebalance every five trading days. Weights are long-only and capped at 60% per asset.
+
+```{r}
+min_cvar <- function(r) {
+  n <- nrow(r)
+  p <- ncol(r)
+  losses <- -100 * r
+  shift <- max(0, -min(losses))
+  fit <- lpSolve::lp("min",
+    c(rep(0, p), 1, rep(1 / ((1 - confidence) * n), n)),
+    rbind(c(rep(1, p), 0, rep(0, n)),
+          cbind(diag(p), matrix(0, p, 1 + n)),
+          cbind(losses, -1, -diag(n))),
+    c("=", rep("<=", p + n)),
+    c(1, rep(weight_cap, p), rep(-shift, n)))
+  stopifnot(fit$status == 0L)
+  w <- fit$solution[seq_len(p)]
+  stopifnot(abs(sum(w) - 1) < 1e-6, all(w >= -1e-6), all(w <= weight_cap + 1e-6))
+  w
+}
+
+run_risk <- function(yr) {
+  s <- splits[[as.character(yr)]]
+  history <- bind_rows(s$train, s$val) |> arrange(date)
+  test <- arrange(s$test, date)
+  actual <- as.matrix(test[targets])
+  hist <- as.matrix(history[targets])
+  pred <- sapply(tickers, function(etf) {
+    d <- chosen |> filter(year == yr, ETF == etf) |> arrange(date)
+    stopifnot(all(d$date == test$date))
+    d$Predicted
+  })
+  errors <- sapply(tickers, function(etf) {
+    d <- semi_join(residuals, selected, by = c("year", "ETF", "Data", "Model")) |>
+      filter(year == yr, ETF == etf) |> arrange(date)
+    stopifnot(all(d$date == history$date))
+    d$Error
+  })
+  errors <- sweep(errors, 2, colMeans(errors), "-")
+  hv <- pmax(as.matrix(history[paste0("vol20_", tickers)]) * sqrt(h), 1e-6)
+  tv <- pmax(as.matrix(test[paste0("vol20_", tickers)]) * sqrt(h), 1e-6)
+  shocks <- errors / hv
+  shocks <- sweep(shocks, 2, colMeans(shocks), "-")
+  ids <- sample(nrow(hist), n_sim, replace = TRUE)
+  ew <- rep(1 / length(tickers), length(tickers))
+  static_w <- min_cvar(hist)
+  rows <- lapply(seq_len(nrow(test)), function(i) {
+    fixed <- sweep(errors, 2, pred[i, ], "+")
+    dynamic <- sweep(sweep(shocks, 2, tv[i, ], "*"), 2, pred[i, ], "+")
+    scenarios <- list(Historical = hist[ids, , drop = FALSE],
+                      Regression_MC = fixed[ids, , drop = FALSE],
+                      Volatility_MC = dynamic[ids, , drop = FALSE])
+    risk <- bind_rows(lapply(names(scenarios), function(method) {
+      r <- scenarios[[method]]
+      bind_rows(lapply(seq_along(tickers), function(j) {
+        risk_row(r[, j], actual[i, j], method, test$date[i], yr, tickers[j])
+      }), risk_row(as.vector(r %*% ew), sum(actual[i, ] * ew),
+                   method, test$date[i], yr, "Equal-weight portfolio"))
+    }))
+    weights <- list(Equal_weight = ew, Historical_CVaR = static_w,
+                    Regression_CVaR = min_cvar(fixed),
+                    Volatility_CVaR = min_cvar(dynamic))
+    allocation <- bind_rows(lapply(names(weights), function(method) {
+      w <- weights[[method]]
+      data.frame(year = yr, date = test$date[i], Strategy = method,
+                 Actual = sum(w * actual[i, ]),
+                 as.list(setNames(w, tickers)), check.names = FALSE)
+    }))
+    list(risk = risk, allocation = allocation)
+  })
+  list(risk = bind_rows(lapply(rows, `[[`, "risk")),
+       allocation = bind_rows(lapply(rows, `[[`, "allocation")))
+}
+
+applications <- lapply(folds$test, run_risk)
+risk <- bind_rows(lapply(applications, `[[`, "risk"))
+allocation <- bind_rows(lapply(applications, `[[`, "allocation"))
+```
+
+## Evaluate probability and risk forecasts
+
+The Brier score (Brier, 1950) measures squared probability error. VaR loss is the 95% quantile (pinball) loss, and breach rate measures the fraction of realized losses greater than predicted VaR (target 5%). We evaluate individual ETFs and the equal-weight portfolio separately.
+
+```{r}
+risk_results <- risk |>
+  mutate(Group = if_else(ETF == "Equal-weight portfolio", "Portfolio", "ETFs"),
+         Loss = -Actual) |>
+  group_by(Group, Method) |>
+  summarise(Brier_gain = mean((Probability_gain - (Actual > 0))^2),
+            VaR_loss = mean((confidence - (Loss < VaR)) * (Loss - VaR)),
+            Breach = mean(Loss > VaR),
+            .groups = "drop")
+kable(risk_results, digits = 4)
+kable(risk |> filter(ETF == "SPY", year == 2022) |>
+        arrange(date, Method) |> slice_head(n = 6), digits = 4)
+```
+
+## Supplementary gain and loss probability results
+
+The paper reports gain Brier scores. Loss Brier scores are added here to address both probability targets explicitly. Zero realized returns are neither gains nor losses, so the two scores need not be identical. This is an additional descriptive metric, not a new model or selection criterion.
+
+```{r}
+loss_results <- risk |>
+  mutate(Group = if_else(ETF == "Equal-weight portfolio", "Portfolio", "ETFs")) |>
+  group_by(Group, Method) |>
+  summarise(Brier_loss = mean((Probability_loss - (Actual < 0))^2),
+            .groups = "drop")
+kable(loss_results, digits = 4)
+```
+
+# 8. Evaluate portfolio allocation
+
+## Compare realized returns and risk
+
+Yearly return compounds the covered five-day periods. Annualized volatility scales the within-year standard deviation of five-day returns by $\sqrt{252/5}$. Realized ES averages the worst 5% of five-day losses. Mean return, volatility and ES average the four yearly values.
+
+```{r}
+portfolio_year <- allocation |>
+  group_by(year, Strategy) |>
+  summarise(Return = prod(1 + Actual) - 1,
+            Volatility = sd(Actual) * sqrt(252 / h),
+            Realized_ES = unname(tail_risk(Actual)["ES"]), .groups = "drop")
+portfolio_results <- portfolio_year |>
+  group_by(Strategy) |>
+  summarise(Mean_return = mean(Return), Worst_year = min(Return),
+            Mean_volatility = mean(Volatility),
+            Mean_ES = mean(Realized_ES), .groups = "drop")
+kable(portfolio_year |> select(year, Strategy, Return) |>
+        pivot_wider(names_from = year, values_from = Return), digits = 4)
+kable(portfolio_results, digits = 4)
+kable(allocation |> group_by(Strategy) |>
+        summarise(across(all_of(tickers), mean), .groups = "drop"), digits = 4)
+```
+
+## Supplementary yearly risk results
+
+```{r}
+kable(portfolio_year |> arrange(year, Strategy), digits = 4)
+```
+
+Returns cover only the included five-day periods, before transaction costs. The long-only CVaR portfolios minimize estimated tail loss with weights summing to one and a 60% cap per asset. Monte Carlo draws preserve cross-asset dependence by sampling residual rows jointly. Residuals are estimated in sample from the full pre-test period, including the influential observation, to retain genuine market shocks; this may underestimate forecast uncertainty. The volatility variant rescales residuals using lagged 20-day volatility. Model and deletion choices use validation MSE only. As previous versions inspected these test years, the analysis is exploratory, not an independent confirmation.
+
+## Save the results
+
+```{r}
+write.csv(predictions, "return-predictions.csv", row.names = FALSE)
+write.csv(results, "model-comparison.csv", row.names = FALSE)
+write.csv(by_year, "year-results.csv", row.names = FALSE)
+write.csv(selected, "selected-models.csv", row.names = FALSE)
+write.csv(influence, "influential-points.csv", row.names = FALSE)
+write.csv(risk, "risk-predictions.csv", row.names = FALSE)
+write.csv(allocation, "portfolio-weights.csv", row.names = FALSE)
+write.csv(portfolio_year, "portfolio-results.csv", row.names = FALSE)
+write.csv(coefficients, "model-coefficients.csv", row.names = FALSE)
+write.csv(tuning, "model-tuning.csv", row.names = FALSE)
+write.csv(by_etf, "etf-results.csv", row.names = FALSE)
+write.csv(selected_details, "selected-model-details.csv", row.names = FALSE)
+write.csv(loss_results, "loss-probability-results.csv", row.names = FALSE)
+```
+
+# References
+
+- Cook, R. D. (1977). Detection of influential observation in linear regression. *Technometrics*, 19(1), 15–18.
+- Hoerl, A. E., and Kennard, R. W. (1970). Ridge regression: Biased estimation for nonorthogonal problems. *Technometrics*, 12(1), 55–67.
+- Tibshirani, R. (1996). Regression shrinkage and selection via the lasso. *JRSS B*, 58(1), 267–288.
+- Zou, H., and Hastie, T. (2005). Regularization and variable selection via the elastic net. *JRSS B*, 67(2), 301–320.
+- Hull, J., and White, A. (1998). Incorporating volatility updating into the historical simulation method for value-at-risk. *Journal of Risk*, 1(1), 5–19.
+- Brier, G. W. (1950). Verification of forecasts expressed in terms of probability. *Monthly Weather Review*, 78(1), 1–3.
+- Rockafellar, R. T., and Uryasev, S. (2000). Optimization of conditional value-at-risk. *Journal of Risk*, 2(3), 21–41.
+- Yahoo Finance. [Historical ETF prices](https://finance.yahoo.com/).
+- Federal Reserve Bank of St. Louis. [CBOE Volatility Index (VIXCLS)](https://fred.stlouisfed.org/series/VIXCLS).
+
+# Attribution
+
+ChatGPT assisted with report organization, method explanations and supplementary diagnostic code.

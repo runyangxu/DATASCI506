@@ -1,0 +1,7 @@
+"Group","Method","Brier_loss"
+"ETFs","Historical",0.249060541676768
+"ETFs","Regression_MC",0.252782689171717
+"ETFs","Volatility_MC",0.250893640373737
+"Portfolio","Historical",0.247919559242424
+"Portfolio","Regression_MC",0.253880026767677
+"Portfolio","Volatility_MC",0.249202650555556
